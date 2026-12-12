@@ -1,6 +1,7 @@
 const express = require('express');
 const bodyParser = require('body-parser');
 const axios = require('axios');
+const crypto = require('crypto');
 const { google } = require('googleapis');
 const multer = require('multer');
 const cloudinary = require('cloudinary').v2;
@@ -50,6 +51,59 @@ try {
 const sheets = google.sheets({ version: 'v4', auth });
 const adminStates = {};
 
+// =========================================================
+// Security Helpers (Random English Order ID + Anti-Abuse)
+// =========================================================
+const trackRateLimitMap = new Map();
+
+function isRateLimited(ip, maxRequests = 15, windowMs = 60 * 1000) {
+  const now = Date.now();
+  const entry = trackRateLimitMap.get(ip) || { count: 0, startTime: now };
+  if (now - entry.startTime > windowMs) {
+    trackRateLimitMap.set(ip, { count: 1, startTime: now });
+    return false;
+  }
+  entry.count += 1;
+  trackRateLimitMap.set(ip, entry);
+  return entry.count > maxRequests;
+}
+
+function generateRandomOrderId(existingIds = new Set()) {
+  // I နှင့် O ကိုဖယ်ထားသဖြင့် 1/0 နှင့် မမှားနိုင်ပါ (24^6 = 191M+ combinations/day)
+  const letters = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+  const todayStr = new Date().toISOString().split('T')[0].replace(/-/g, '');
+
+  for (let attempt = 0; attempt < 25; attempt++) {
+    const bytes = crypto.randomBytes(6);
+    let randomPart = '';
+    for (let i = 0; i < 6; i++) {
+      randomPart += letters[bytes[i] % letters.length];
+    }
+    const candidate = `ORD-${todayStr}-${randomPart}`;
+    if (!existingIds.has(candidate.toLowerCase())) {
+      return candidate;
+    }
+  }
+  // Fallback 8-char random English letters
+  const bytes = crypto.randomBytes(8);
+  let fallbackPart = '';
+  for (let i = 0; i < 8; i++) fallbackPart += letters[bytes[i] % letters.length];
+  return `ORD-${todayStr}-${fallbackPart}`;
+}
+
+function maskName(name) {
+  const str = String(name || '').trim();
+  if (!str) return 'Customer';
+  if (str.length <= 2) return str[0] + '*';
+  return str.slice(0, 2) + '***' + str.slice(-1);
+}
+
+function maskPhone(phone) {
+  const str = String(phone || '').trim();
+  if (str.length <= 4) return '****';
+  return str.slice(0, 3) + '****' + str.slice(-3);
+}
+
 app.get('/', (req, res) => {
   res.send('Kelvin Online Shop Backend API is running!');
 });
@@ -75,17 +129,17 @@ app.get('/api/items', async (req, res) => {
     for (let i = 1; i < rows.length; i++) {
       let r = rows[i];
       items.push({
-        productId: r[0] || '', 
-        productName: r[1] || '', 
+        productId: r[0] || '',
+        productName: r[1] || '',
         imageUrl: r[2] || '',
-        price3ml: Number(r[3]) || 0, 
+        price3ml: Number(r[3]) || 0,
         price5ml: Number(r[4]) || 0,
-        price10ml: Number(r[5]) || 0, 
+        price10ml: Number(r[5]) || 0,
         price30ml: Number(r[6]) || 0,
-        price100ml: Number(r[7]) || 0, 
+        price100ml: Number(r[7]) || 0,
         category: r[8] || 'All',
-        type: r[9] || '', 
-        description: r[10] || '', 
+        type: r[9] || '',
+        description: r[10] || '',
         status: r[11] || 'Active'
       });
     }
@@ -97,7 +151,7 @@ app.get('/api/items', async (req, res) => {
   }
 });
 
-// 2. Customer Order API
+// 2. Customer Order API (Sheet2!A:M Structure Preserved + Random English Order ID)
 app.post('/api/order', async (req, res) => {
   try {
     const data = req.body;
@@ -110,22 +164,38 @@ app.post('/api/order', async (req, res) => {
       photoUrl = uploadResponse.secure_url;
     }
 
-    const todayStr = new Date().toISOString().split('T')[0].replace(/-/g, '');
     const items = typeof data.items === 'string' ? JSON.parse(data.items) : data.items;
 
+    // Fetch existing Order IDs (Col K) to guarantee 100% uniqueness
     const sheetData = await sheets.spreadsheets.values.get({
       spreadsheetId: GOOGLE_SHEET_ID,
-      range: 'Sheet2!A:M',
+      range: 'Sheet2!K:K',
     });
 
-    const nextRow = (sheetData.data.values ? sheetData.data.values.length : 1) + 1;
-    const orderId = `ORD-${todayStr}-${String(nextRow).padStart(4, '0')}`;
+    const existingIds = new Set(
+      (sheetData.data.values || [])
+        .map(r => (r[0] || '').toString().trim().toLowerCase())
+        .filter(Boolean)
+    );
 
+    const orderId = generateRandomOrderId(existingIds);
+    const totalAmount = items.reduce((sum, i) => sum + (Number(i.price) * Number(i.quantity)), 0);
+
+    // Exact Sheet2!A:M column order
     let rowValues = [
-      data.date, data.customer, data.phone, data.viber || '', data.address,
-      items.map(i => `${i.name} (x${i.quantity})`).join(', '),
-      items.reduce((sum, i) => sum + (i.price * i.quantity), 0),
-      "Pending", photoUrl, data.paymentMethod, orderId, "", "Pending"
+      data.date,                                               // A: Date
+      data.customer,                                           // B: Customer
+      data.phone,                                              // C: Phone
+      data.viber || '',                                        // D: Viber
+      data.address,                                            // E: Address
+      items.map(i => `${i.name} (x${i.quantity})`).join(', '), // F: ItemName
+      totalAmount,                                             // G: Price (Total)
+      "Pending",                                               // H: Status
+      photoUrl,                                                // I: Photo URL
+      data.paymentMethod,                                      // J: Payment Method
+      orderId,                                                 // K: Order ID (Random English)
+      "",                                                      // L: Way Bill
+      "Pending"                                                // M: Status
     ];
 
     await sheets.spreadsheets.values.append({
@@ -135,6 +205,10 @@ app.post('/api/order', async (req, res) => {
       requestBody: { values: [rowValues] }
     });
 
+    const deliActionNote = data.paymentMethod === 'Cash on Delivery'
+      ? `\n⚠️ *COD:* ဖုန်းဆက်ပြီး Deli ခ ကြိုလွှဲခိုင်းရန်`
+      : `\n🛵 *Delivery:* Customer ဘက်မှ သီးသန့်ရှင်းမည်`;
+
     const caption = `✨ *FRAGRANCE BY KELVIN* ✨\n` +
                     `━━━━━━━━━━━━━━━━━━━\n` +
                     `🛒 *New Order Received*\n\n` +
@@ -142,8 +216,10 @@ app.post('/api/order', async (req, res) => {
                     `👤 Name: ${data.customer}\n` +
                     `📞 Phone: ${data.phone}\n` +
                     `📍 Address: ${data.address}\n` +
+                    `🛍 Items: ${rowValues[5]}\n` +
                     `💰 Payment: ${data.paymentMethod}\n` +
-                    `💵 Total: ${rowValues[6].toLocaleString()} Ks`;
+                    `💵 Total: ${totalAmount.toLocaleString()} Ks` +
+                    `${deliActionNote}`;
 
     const inlineKeyboard = {
       inline_keyboard: [
@@ -171,7 +247,69 @@ app.post('/api/order', async (req, res) => {
   }
 });
 
-// 3. Telegram Webhook
+// 3. Public Order Tracking API (Exact Random Order ID Only + Rate Limit + PII Masking)
+app.get('/api/order-status', async (req, res) => {
+  try {
+    const clientIp = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown').toString().split(',')[0].trim();
+    if (isRateLimited(clientIp, 15, 60 * 1000)) {
+      return res.status(429).json({
+        result: 'error',
+        message: 'တောင်းဆိုမှု အကြိမ်ရေ များနေပါသည်။ ၁ မိနစ်ခန့် စောင့်ပြီး ထပ်မံစစ်ဆေးပါ။'
+      });
+    }
+
+    const orderIdQuery = (req.query.orderId || req.query.q || '').toString().trim();
+    if (!orderIdQuery || orderIdQuery.length < 10) {
+      return res.status(400).json({
+        result: 'error',
+        message: 'Order ID အပြည့်အစုံ မှန်ကန်စွာ ရိုက်ထည့်ပါ (ဥပမာ: ORD-20261212-KXMWRP)'
+      });
+    }
+
+    const sheetRes = await sheets.spreadsheets.values.get({
+      spreadsheetId: GOOGLE_SHEET_ID,
+      range: 'Sheet2!A:M',
+    });
+
+    const rows = sheetRes.data.values || [];
+    let foundRow = null;
+
+    for (let i = rows.length - 1; i >= 1; i--) {
+      const cellOrderId = (rows[i][10] || '').toString().trim();
+      if (cellOrderId && cellOrderId.toLowerCase() === orderIdQuery.toLowerCase()) {
+        foundRow = rows[i];
+        break;
+      }
+    }
+
+    if (!foundRow) {
+      return res.json({ result: 'not_found', order: null });
+    }
+
+    // Col H is primary Status; fallback to Col M if H is empty
+    const currentStatus = (foundRow[7] || foundRow[12] || 'Pending').toString().trim();
+
+    return res.json({
+      result: 'success',
+      order: {
+        orderId: foundRow[10] || '',
+        date: foundRow[0] || '',
+        customer: maskName(foundRow[1]),
+        phone: maskPhone(foundRow[2]),
+        items: foundRow[5] || '',
+        total: Number(foundRow[6] || 0),
+        paymentMethod: foundRow[9] || '',
+        status: currentStatus,
+        waybill: (foundRow[11] || '').toString().trim()
+      }
+    });
+  } catch (err) {
+    console.error("Order Status Error:", err.message);
+    return res.status(500).json({ result: 'error', message: 'Failed to fetch order status.' });
+  }
+});
+
+// 4. Telegram Webhook
 app.post('/api/telegram-webhook', upload.single('document'), async (req, res) => {
   try {
     const update = req.body;
@@ -217,8 +355,8 @@ app.post('/api/telegram-webhook', upload.single('document'), async (req, res) =>
       else if (textMsg === '/finish') {
         await sendReportExcel(chatId, 'Finish');
       }
-      else if (textMsg.startsWith('/ORD-') || textMsg.startsWith('/ord-')) {
-        const lookupOrderId = textMsg.replace('/', '');
+      else if (textMsg.toUpperCase().startsWith('/ORD-') || textMsg.toUpperCase().startsWith('ORD-')) {
+        const lookupOrderId = textMsg.replace(/^\//, '');
         await sendVoucherCardByOrderId(chatId, lookupOrderId);
       }
       else if (adminStates[chatId] && adminStates[chatId].action === 'waiting_waybill') {
@@ -256,15 +394,23 @@ app.post('/api/telegram-webhook', upload.single('document'), async (req, res) =>
   }
 });
 
+// Sync BOTH Col H and Col M so Cancelled / Finish orders never stay out-of-sync
 async function updateOrderStatus(orderId, status) {
   const res = await sheets.spreadsheets.values.get({ spreadsheetId: GOOGLE_SHEET_ID, range: 'Sheet2!A:M' });
   const rows = res.data.values;
   if (!rows) return;
-  for (let i = 0; i < rows.length; i++) {
-    if (rows[i][10] === orderId) {
-      await sheets.spreadsheets.values.update({
-        spreadsheetId: GOOGLE_SHEET_ID, range: `Sheet2!H${i+1}`,
-        valueInputOption: 'USER_ENTERED', requestBody: { values: [[status]] }
+  for (let i = 1; i < rows.length; i++) {
+    if (rows[i][10] && rows[i][10].toString().trim().toLowerCase() === orderId.toLowerCase()) {
+      const rowIndex = i + 1;
+      await sheets.spreadsheets.values.batchUpdate({
+        spreadsheetId: GOOGLE_SHEET_ID,
+        requestBody: {
+          valueInputOption: 'USER_ENTERED',
+          data: [
+            { range: `Sheet2!H${rowIndex}`, values: [[status]] },
+            { range: `Sheet2!M${rowIndex}`, values: [[status]] }
+          ]
+        }
       });
       break;
     }
@@ -275,12 +421,14 @@ async function updateOrderWaybillAndStatus(orderId, waybill, status) {
   const res = await sheets.spreadsheets.values.get({ spreadsheetId: GOOGLE_SHEET_ID, range: 'Sheet2!A:M' });
   const rows = res.data.values;
   if (!rows) return;
-  for (let i = 0; i < rows.length; i++) {
-    if (rows[i][10] === orderId) {
+  for (let i = 1; i < rows.length; i++) {
+    if (rows[i][10] && rows[i][10].toString().trim().toLowerCase() === orderId.toLowerCase()) {
       const rowIndex = i + 1;
       await sheets.spreadsheets.values.update({
-        spreadsheetId: GOOGLE_SHEET_ID, range: `Sheet2!H${rowIndex}:M${rowIndex}`,
-        valueInputOption: 'USER_ENTERED', requestBody: { values: [[status, rows[i][8], rows[i][9], orderId, waybill, status]] }
+        spreadsheetId: GOOGLE_SHEET_ID,
+        range: `Sheet2!H${rowIndex}:M${rowIndex}`,
+        valueInputOption: 'USER_ENTERED',
+        requestBody: { values: [[status, rows[i][8] || '', rows[i][9] || '', rows[i][10], waybill, status]] }
       });
       break;
     }
@@ -291,9 +439,9 @@ async function sendVoucherCardByOrderId(chatId, orderId) {
   try {
     const res = await sheets.spreadsheets.values.get({ spreadsheetId: GOOGLE_SHEET_ID, range: 'Sheet2!A:M' });
     const rows = res.data.values || [];
-    
+
     let foundRow = null;
-    for (let r of rows) {
+    for (let r of rows.slice(1)) {
       if (r[10] && r[10].toString().trim().toLowerCase() === orderId.toLowerCase()) {
         foundRow = r;
         break;
@@ -307,6 +455,7 @@ async function sendVoucherCardByOrderId(chatId, orderId) {
       return;
     }
 
+    const actualOrderId = foundRow[10];
     const date = foundRow[0] || 'N/A';
     const customer = foundRow[1] || 'N/A';
     const phone = foundRow[2] || 'N/A';
@@ -316,12 +465,12 @@ async function sendVoucherCardByOrderId(chatId, orderId) {
     const status = foundRow[7] || 'N/A';
     const photoUrl = foundRow[8] || '';
     const payment = foundRow[9] || 'N/A';
-    const waybill = foundRow[11] || foundRow[12] || 'None';
+    const waybill = foundRow[11] || 'None';
 
     const voucherText = `✨ *FRAGRANCE BY KELVIN* ✨\n` +
                         `━━━━━━━━━━━━━━━━━━━\n` +
                         `📄 *OFFICIAL ORDER VOUCHER*\n\n` +
-                        `🆔 Order ID: \`${orderId}\`\n` +
+                        `🆔 Order ID: \`${actualOrderId}\`\n` +
                         `📅 Date: ${date}\n` +
                         `👤 Name: ${customer}\n` +
                         `📞 Phone: ${phone}\n` +
@@ -337,12 +486,12 @@ async function sendVoucherCardByOrderId(chatId, orderId) {
     let keyboardRows = [];
     if (status === 'Pending') {
       keyboardRows.push([
-        { text: "➕ Add WayBill", callback_data: `add_wb_${orderId}` },
-        { text: "❌ Cancel", callback_data: `cancel_${orderId}` }
+        { text: "➕ Add WayBill", callback_data: `add_wb_${actualOrderId}` },
+        { text: "❌ Cancel", callback_data: `cancel_${actualOrderId}` }
       ]);
     } else if (status === 'In Progress') {
       keyboardRows.push([
-        { text: "❌ Cancel", callback_data: `cancel_${orderId}` }
+        { text: "❌ Cancel", callback_data: `cancel_${actualOrderId}` }
       ]);
     }
 
@@ -367,9 +516,10 @@ async function sendVoucherCardByOrderId(chatId, orderId) {
 
 async function sendOrdersListByStatus(chatId, statusFilter, showAddWbButton) {
   const res = await sheets.spreadsheets.values.get({ spreadsheetId: GOOGLE_SHEET_ID, range: 'Sheet2!A:M' });
-  const rows = res.data.values || [];
-  
-  let filtered = rows.filter(r => (r[7] === statusFilter || r[12] === statusFilter));
+  const rows = (res.data.values || []).slice(1);
+
+  // Col H is primary status (prevents Cancelled orders from appearing)
+  let filtered = rows.filter(r => (r[7] || '').toString().trim() === statusFilter);
 
   if (filtered.length === 0) {
     await axios.post(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
@@ -453,10 +603,10 @@ async function processExcelUpload(excelRows, chatId) {
       newRowsCount++;
     }
 
-    for (let j = 0; j < sheet2Rows.length; j++) {
+    for (let j = 1; j < sheet2Rows.length; j++) {
       const s2Row = sheet2Rows[j];
       const s2OrderId = (s2Row[10] || '').toString().trim();
-      const s2Waybill = (s2Row[11] || s2Row[12] || '').toString().trim();
+      const s2Waybill = (s2Row[11] || '').toString().trim();
 
       let matchFound = false;
       if (s2Waybill && s2Waybill.toLowerCase() === waybill.toLowerCase()) {
@@ -472,13 +622,15 @@ async function processExcelUpload(excelRows, chatId) {
 
       if (matchFound) {
         const rowIndex = j + 1;
-        await sheets.spreadsheets.values.update({
-          spreadsheetId: GOOGLE_SHEET_ID, range: `Sheet2!H${rowIndex}`,
-          valueInputOption: 'USER_ENTERED', requestBody: { values: [["Finish"]] }
-        });
-        await sheets.spreadsheets.values.update({
-          spreadsheetId: GOOGLE_SHEET_ID, range: `Sheet2!M${rowIndex}`,
-          valueInputOption: 'USER_ENTERED', requestBody: { values: [["Finish"]] }
+        await sheets.spreadsheets.values.batchUpdate({
+          spreadsheetId: GOOGLE_SHEET_ID,
+          requestBody: {
+            valueInputOption: 'USER_ENTERED',
+            data: [
+              { range: `Sheet2!H${rowIndex}`, values: [["Finish"]] },
+              { range: `Sheet2!M${rowIndex}`, values: [["Finish"]] }
+            ]
+          }
         });
         updatedOrdersCount++;
       }
@@ -493,12 +645,12 @@ async function processExcelUpload(excelRows, chatId) {
 
 async function sendReportExcel(chatId, statusFilter) {
   const res = await sheets.spreadsheets.values.get({ spreadsheetId: GOOGLE_SHEET_ID, range: 'Sheet2!A:M' });
-  const rows = res.data.values || [];
+  const rows = (res.data.values || []).slice(1);
 
-  let filtered = rows.filter(r => (r[7] === statusFilter || r[12] === statusFilter));
+  let filtered = rows.filter(r => (r[7] || '').toString().trim() === statusFilter);
   let wbData = [["Date", "Customer", "Phone", "Address", "Items", "Total", "Status", "Payment", "OrderID", "Waybill"]];
   filtered.forEach(r => {
-    wbData.push([r[0], r[1], r[2], r[4], r[5], r[6], r[7], r[9], r[10], r[12]]);
+    wbData.push([r[0] || '', r[1] || '', r[2] || '', r[4] || '', r[5] || '', r[6] || 0, r[7] || '', r[9] || '', r[10] || '', r[11] || '']);
   });
 
   const ws = XLSX.utils.aoa_to_sheet(wbData);
@@ -520,5 +672,9 @@ async function sendReportExcel(chatId, statusFilter) {
   fs.unlinkSync(filePath);
 }
 
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+if (!process.env.VERCEL) {
+  const PORT = process.env.PORT || 3000;
+  app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+}
+
+module.exports = app;
